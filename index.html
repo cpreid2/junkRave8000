@@ -13291,16 +13291,36 @@
         this._activeTouchCount = 0;
         this._nativeTouchPinching = false;
         this._nativePinchDist = 0;
+        this._nativePinchMid = null;
+        this._nativePinchIds = null;
+        this._needsTouchResync = false;
         this._pinchCooldownUntil = 0;
         this._gesturePrevScale = 1;
 
-        const isTimelineTouch = (touches) => {
+        const isExcludedMultiTouch = (touches) => {
           const tlEl = document.getElementById('timeline-tracks');
-          if (!tlEl || document.body.classList.contains('timeline-hidden')) return false;
+          const tlActive = tlEl && !document.body.classList.contains('timeline-hidden');
+          const jpadEl = document.getElementById('touch-jolt-pad');
+          const jpadActive = jpadEl && jpadEl.classList.contains('open');
           for (let i = 0; i < touches.length; i++) {
-            if (touches[i].target && tlEl.contains(touches[i].target)) return true;
+            const t = touches[i].target;
+            if (!t) continue;
+            if (tlActive && tlEl.contains(t)) return true;
+            if (jpadActive && jpadEl.contains(t)) return true;
           }
           return false;
+        };
+
+        const seedNativePinch = (t0, t1) => {
+          const dx = t1.clientX - t0.clientX;
+          const dy = t1.clientY - t0.clientY;
+          this._nativeTouchPinching = true;
+          this._nativePinchDist = Math.max(12, Math.hypot(dx, dy));
+          this._nativePinchMid = {
+            x: (t0.clientX + t1.clientX) * 0.5,
+            y: (t0.clientY + t1.clientY) * 0.5
+          };
+          this._nativePinchIds = [t0.identifier, t1.identifier];
         };
 
         // Block iOS / iPadOS / macOS Safari native webpage pinch-zoom everywhere & route pinch to 3D robot zoom!
@@ -13324,21 +13344,21 @@
           this._gesturePrevScale = 1;
         }, { passive: false, capture: true });
 
-        // Document-wide 2-finger touch pinch handler (iPhone / iPad / Android):
-        // Prevents whole-app browser zoom everywhere and zooms straight in/out on the robot like the scroll wheel
+        // Document-wide 2-finger touch pinch + pan handler (iPhone / iPad / Android):
+        // Prevents whole-app browser zoom everywhere while enabling simultaneous 2-finger pinch-zoom
+        // and 3D camera-plane panning (horizontal X/Z + vertical camera height Y) across the scene
         // (except when pinching directly on #timeline-tracks, which expands the song timeline).
         document.addEventListener('touchstart', (e) => {
           this._activeTouchCount = e.touches.length;
           if (e.touches.length >= 2) {
             e.preventDefault();
             this.isDragging = false;
-            if (!isTimelineTouch(e.touches)) {
-              const dx = e.touches[1].clientX - e.touches[0].clientX;
-              const dy = e.touches[1].clientY - e.touches[0].clientY;
-              this._nativeTouchPinching = true;
-              this._nativePinchDist = Math.max(12, Math.hypot(dx, dy));
+            if (!isExcludedMultiTouch(e.touches)) {
+              seedNativePinch(e.touches[0], e.touches[1]);
             } else {
               this._nativeTouchPinching = false;
+              this._nativePinchMid = null;
+              this._nativePinchIds = null;
             }
           }
         }, { passive: false });
@@ -13347,23 +13367,76 @@
           this._activeTouchCount = e.touches.length;
           if (e.touches.length >= 2) {
             e.preventDefault();
-            if (!this._nativeTouchPinching && !isTimelineTouch(e.touches)) {
-              const dx0 = e.touches[1].clientX - e.touches[0].clientX;
-              const dy0 = e.touches[1].clientY - e.touches[0].clientY;
-              this._nativeTouchPinching = true;
-              this._nativePinchDist = Math.max(12, Math.hypot(dx0, dy0));
+            const t0 = e.touches[0], t1 = e.touches[1];
+            if (!this._nativeTouchPinching) {
+              if (!isExcludedMultiTouch(e.touches)) {
+                seedNativePinch(t0, t1);
+              }
               return;
             }
-            if (this._nativeTouchPinching) {
-              const dx = e.touches[1].clientX - e.touches[0].clientX;
-              const dy = e.touches[1].clientY - e.touches[0].clientY;
-              const dist = Math.max(12, Math.hypot(dx, dy));
-              if (this._nativePinchDist > 0) {
-                const zoomRatio = clamp(this._nativePinchDist / dist, 0.78, 1.28);
-                this.applyCameraZoomFactor(zoomRatio, false);
-              }
-              this._nativePinchDist = dist;
+            if (!this._nativePinchIds || !this._nativePinchMid ||
+                this._nativePinchIds[0] !== t0.identifier || this._nativePinchIds[1] !== t1.identifier) {
+              seedNativePinch(t0, t1);
+              return;
             }
+            const dx = t1.clientX - t0.clientX;
+            const dy = t1.clientY - t0.clientY;
+            const dist = Math.max(12, Math.hypot(dx, dy));
+            const midX = (t0.clientX + t1.clientX) * 0.5;
+            const midY = (t0.clientY + t1.clientY) * 0.5;
+
+            const radMult = Math.max(0.4, this._lastRadMult || 1.0);
+            const rBefore = Math.max(1.2, this.camRadius * radMult);
+
+            if (this._nativePinchDist > 0) {
+              const zoomRatio = clamp(this._nativePinchDist / dist, 0.78, 1.28);
+              this.applyCameraZoomFactor(zoomRatio, false);
+            }
+
+            const rAfter = Math.max(1.2, this.camRadius * radMult);
+            const rect = el.getBoundingClientRect();
+            const vh = Math.max(320, rect.height || window.innerHeight || 768);
+            const vw = Math.max(320, rect.width || window.innerWidth || 1024);
+            const cxScreen = rect.left + vw * 0.5;
+            const cyScreen = rect.top + vh * 0.5;
+            const fovRad = ((this.camera.fov || 39) * Math.PI) / 180;
+            const pxToWorldPerUnitR = (2 * Math.tan(fovRad * 0.5)) / vh;
+
+            const dmx = midX - this._nativePinchMid.x;
+            const dmy = midY - this._nativePinchMid.y;
+            const offXPrev = this._nativePinchMid.x - cxScreen;
+            const offYPrev = this._nativePinchMid.y - cyScreen;
+            const locked = this.isTargetLocked();
+            const focalR = locked ? 0 : (rBefore - rAfter);
+
+            const deltaRight = (-dmx * rAfter * 1.15 + offXPrev * focalR) * pxToWorldPerUnitR;
+            const deltaUp    = ( dmy * rAfter * 1.15 - offYPrev * focalR) * pxToWorldPerUnitR;
+
+            if (Math.abs(deltaRight) > 1e-5 || Math.abs(deltaUp) > 1e-5) {
+              this._ctrlPanTimer = 0;
+              const th = this._smTheta != null ? this._smTheta : this.camTheta;
+              const phi = this._smPhi != null ? this._smPhi : this.camPhi;
+              const rx = Math.cos(th), rz = -Math.sin(th);
+              const negCosPhi = -Math.cos(phi);
+              const ux = negCosPhi * Math.sin(th), uy = Math.sin(phi), uz = negCosPhi * Math.cos(th);
+              const dWX = deltaRight * rx + deltaUp * ux;
+              const dWY = deltaUp * uy;
+              const dWZ = deltaRight * rz + deltaUp * uz;
+
+              if (locked) {
+                this._lockDollyX = clamp((this._lockDollyX || 0) + dWX, -8.5, 8.5);
+                this._lockDollyZ = clamp((this._lockDollyZ || 0) + dWZ, -8.5, 8.5);
+                this._lockDollyY = clamp((this._lockDollyY || 0) + dWY, -2.2, 5.2);
+              } else {
+                this.camPanWX = clamp((this.camPanWX || 0) + dWX, -7.5, 7.5);
+                this.camPanWZ = clamp((this.camPanWZ || 0) + dWZ, -7.5, 7.5);
+                this.camPanY  = clamp((this.camPanY  || 0) + dWY, -1.5, 5.0);
+              }
+            }
+
+            this._nativePinchDist = dist;
+            this._nativePinchMid.x = midX;
+            this._nativePinchMid.y = midY;
           }
         }, { passive: false });
 
@@ -13373,6 +13446,9 @@
             if (this._nativeTouchPinching) {
               this._nativeTouchPinching = false;
               this._nativePinchDist = 0;
+              this._nativePinchMid = null;
+              this._nativePinchIds = null;
+              this._needsTouchResync = true;
               this._pinchCooldownUntil = performance.now() + 95;
             }
             if (this._activeTouchCount === 1 && e.touches[0]) {
@@ -13408,6 +13484,7 @@
               const ob = document.getElementById('orbit-btn');
               if (ob) ob.classList.remove('active');
             }
+            this._needsTouchResync = false;
             this.lastMouse = { x: e.clientX, y: e.clientY };
             return;
           }
@@ -13447,8 +13524,9 @@
               this.isDragging = false;
               return;
             }
-            if (performance.now() < this._pinchCooldownUntil) {
+            if (performance.now() < this._pinchCooldownUntil || this._needsTouchResync) {
               this.lastMouse = { x: e.clientX, y: e.clientY };
+              this._needsTouchResync = false;
               return;
             }
             if (!this.isDragging) return;
@@ -14107,8 +14185,9 @@
         const robLockY = robCenterY + (this._lockBiasY || 0);
         const robLockZ = this._v1.z;
 
-        // When unpanned, smoothly center close-in zoom onto the robot's live torso/hip axis so scroll & pinch zoom straight onto the robot!
-        const unpannedFrac = 1 - clamp(Math.hypot(this._smPanX || 0, this._smPanZ || 0) / 0.85, 0, 1);
+        // When unpanned, smoothly center close-in zoom onto the robot's live torso/hip axis so scroll & pinch zoom straight onto the robot,
+        // while releasing cleanly as soon as the user pans horizontally or vertically in height!
+        const unpannedFrac = 1 - clamp(Math.hypot(this._smPanX || 0, (this._smPanY || 0) * 0.45, this._smPanZ || 0) / 1.15, 0, 1);
         const closeRobotFocus = (1 - smoothstep(1.55, 3.65, this._smRadius)) * 0.78 * unpannedFrac;
         const freeBaseX = lerp((v.stageX + ikTrackX * 0.45) * 0.4, robLockX, closeRobotFocus);
         const freeBaseY = lerp(baseY, robCenterY, closeRobotFocus * 0.65);
